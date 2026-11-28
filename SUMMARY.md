@@ -3523,3 +3523,49 @@ frame-128 / 192 / 256：差异 0.00%，最大通道差 0
 ⇒ **在不改变「每 draw 200 条描述符」与「每帧检查 7.4 GB 页」这两个机制的前提下，preparing 20 ms 不可达。**
 真正需要的是减少每 draw 条目数（标题侧语义决定的）或减少检查字节数（需要新的写监视机制），
 两者都不是本会话剩余预算能安全完成的。
+
+---
+
+## 92. `send::take`（copies 阶段最大块）已在带宽地板上
+
+### 定位
+
+`copies_work::TAKEN`（121.7 µs/submission ≈ 4.9 ms/帧）里只有一句：
+`send::take(self, &dirty)`（`host/send.rs:239`）。
+
+### 它做什么
+
+1. 每个 dirty shadow 建 `runs` 向量，再建 `copies`/`moves`/`work` 四个 Vec；
+2. 对「短范围」（`short()`）把它**逐 4 字节展开成 8 字节 pair**（`[offset, word]`，2× 写入放大）；
+3. `crate::shadow::copy_all(moves)` 做整词 memcpy。
+
+### 实测（STATS 采集了但从未打印，本轮补上一行报告）
+
+最后一条窗口快照：
+
+```
+bytes = 326,743,320（326 MB）   runs = 12,737   pairs = 601,781   µs = 25,374（25.4 ms）
+⇒ 326 MB ÷ 25.4 ms = 12.8 GB/s
+```
+
+**memcpy 地板是 14–16 GB/s ⇒ 这个函数已经跑到地板的 80–90%。**
+
+pair 展开：601,781 对 × 8 B = 4.8 MB 写入，按 2–10 ns/对 估 1.2–6 ms，占 25.4 ms 的 5–24%，
+不是主体；**主体是 326 MB 的真实搬运**。
+
+### 顺带修正一个诊断标签
+
+`send` 的 STATS 会被别处读走并清零，所以原文的 "since the start" 是错的，已改为
+"over the last window (the counters are read and cleared elsewhere)"。
+
+### 结论：preparing 的四块全部到头
+
+| 块 | µs/draw | 性质 |
+|---|---|---|
+| 刷新检查 | ~6–7.5 | 真实工作为主（62.4% 的询问确有写入） |
+| `send::take`（copies 阶段） | ~1.7（4.9 ms ÷ 2,800 draws） | **12.8 GB/s，接近地板** |
+| 描述符镜像 | ~4.3–4.6 | 逐条循环，缓存无收益（§91） |
+| textures | ~0.6 | |
+
+⇒ **每一块都在结构性地板上**。要再降只能换机制：减少每 draw 条目数、减少要搬的字节数、
+或换写监视方式。这三件都不是「优化现有循环」能做到的。
