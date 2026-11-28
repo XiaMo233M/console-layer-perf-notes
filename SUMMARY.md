@@ -3105,3 +3105,56 @@ copies_work.rs                9,177 B
 
 围绕 `card_before` 加一个 TOTAL 块（入口到 `Some(plan)`），用「TOTAL − 九块之和」直接量出未覆盖量，
 再在 TAKEN→THE_LIST、THE_LIST→COMPARE 两个缝里各加一个块。
+
+---
+
+## 83. 又一个指标名误导：帧行的 `copies` 是刷新工作，不是 copies 阶段
+
+### 证据
+
+给 `Host::card_before` 加了 `copies_work::TOTAL`（入口到 `Some(plan)`）：
+
+```
+TOTAL（整个 card_before）  251.7 µs/submission
+九块之和                    255.8 µs/submission
+未覆盖                        −4.1 µs   ⇒ 九块**完整覆盖** card_before
+```
+
+但帧行同时写着 `copies 22.0 ms/帧`。追它的来源（`host.rs:11173`）：
+
+```rust
+let [copy_ms, copy_mb, ..] = [0,1,2,3].map(|i| PREPARING[i].swap(0, Relaxed) as f64 / scale / frames);
+```
+
+`PREPARING[0]` 的累加点只有两处：
+- `Host::update`（`host.rs:9931`）：`shadow.update(from, to-from)` 每个范围一次，**刷新 host copy**；
+- 前端刷新路径（`host.rs:8915` 与 `10109–10112`）：把内部和减掉、加上本次总耗时。
+
+⇒ **帧行的 `copies X ms Y MB` 是「把 host copy 刷到最新」的时间和字节（刷新扫描 + 拷贝）**，
+**不是** `card_before`（"copies in the card's memory"）那个阶段。
+
+### 修正后的优先级
+
+preparing 46 ms 的大头是：
+
+| 项 | ms/帧 | 性质 |
+|---|---|---|
+| **刷新（`PREPARING[0]`，帧行的 "copies"）** | **22.0**（90.7 MB） | 扫描 + memcpy |
+| `card_before`（copies in the card's memory） | ~8–10（252 µs/sub × 30–40 提交） | 逐块已分解，见 §82 |
+| textures | 2.9（34 MB） | |
+| 其余（描述符镜像等） | 余量 | |
+
+**这解释了为什么之前 15 轮盯着描述符与 copies 阶段都没打动 preparing**：最大项一直是刷新。
+
+### 已知可复用的旧测量
+
+- 刷新扫描宽度分布（§t2）：4380 条 1 页 / 360 条 2 页 / 174 条 3–4 页 / 153 条 5–8 页 / 238 条 9–16 页 / 1270 条 17+ 页，
+  共 **225,078 页**，平均 34.2 页/次检查，检查开销约 **8.78 ms**（39 ns/页）；
+- 17+ 页区间占页数 77–95%；
+- `Deferred.refreshed`（`HashSet<(host, addr, bytes)>`）已做**每 list 内**去重。
+
+### 下一步（刷新这条线）
+
+1. 把 22 ms 拆成「检查（39 ns/页 × 页数）」与「拷贝（90.7 MB / 有效带宽）」两部分，给出各自地板；
+2. 测**跨 list / 跨帧的重复刷新**：同一 `(host, addr, bytes)` 在一帧内被刷新几次（现在只按 list 去重）；
+3. 若重复高，把 `refreshed` 提到「每提交」甚至「每帧」粒度，用版本号而非重扫判断。
