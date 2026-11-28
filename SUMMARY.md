@@ -2890,3 +2890,52 @@ preparing             = 49.1 ms
 - 风险：破坏正确性（描述符错位会花屏/崩），且**仍不足以到 60 fps**。
 
 不建议在未确认「描述符布局兼容性」前投入。
+
+---
+
+## 79. 显存/共享内存实测：稀疏驻留不是杠杆；6 GB 共享主要是我们自己的系统内存缓冲
+
+### 之前我说错的地方
+
+我用 `nvidia-smi` 只看**专用**显存，看到 10.2–11.1 GB / 16.3 GB 就说「显存没满」。
+**那是漏账**：`nvidia-smi` 在 Windows 上不统计共享（系统内存里给 GPU 用的那部分）。
+按 PID 精确匹配 `GPU Process Memory(*)\{Dedicated,Shared} Usage` 才是全账。
+
+### 实测（同一构建，按真实进程 PID）
+
+| 配置 | 专用 | 共享 | 合计 | 帧时中位 | GPU 中位 |
+|---|---|---|---|---|---|
+| 稀疏驻留开（默认） | 8,695 MB | 5,973 MB | 14,668 MB | 68.8 ms | 0.2 ms |
+| `VICTORY_WAIT_RESIDENT=0` | 9,253 MB | **7,130 MB** | 16,383 MB | 69.5 ms | 0.7 ms |
+
+⇒ **关掉稀疏驻留没有收益，共享反而更高**。记忆里那条「5–6 → 11 fps」在现在的代码上不成立（那次是另一个构建状态）。**这条线关闭。**
+
+### 引擎自己的记账（一次 150 秒运行的报告行）
+
+```
+our own allocations: 1,342 MB in 1,442,073 blocks
+     under 4 KiB: 241 MB in 1,423,186 blocks   ← 142 万个 <4 KiB 的分配，平均 170 字节
+     to 64 KiB: 221 MB in 18,007
+     to 1 MiB:   93 MB in 841
+     larger:    788 MB in 39
+host copies the title fills: 58,952 alive 4,634 MB (58,802 个是 placed)
+the card: 9,711 MB in use of a budget of 15,227 MB, 6,732 MB 的在共享内存
+```
+
+要点：
+1. 那 4,634 MB「标题填充纹理的宿主副本」是 **placed 在 `D3D12_HEAP_TYPE_DEFAULT`（显存）堆里**（`pool.rs:530`），不是被驱逐；
+2. 我们自有分配只有 **1,342 MB**；
+3. 所以共享那 6 GB 主要不是纹理，而是**我们自己的 `D3D12_HEAP_TYPE_CUSTOM` 缓冲**（`host.rs:12106` 的 `shared_buffer`：影子副本、staging 之类，本来就该由 CPU 写）＋ Windows 的记账方式。
+
+### 新发现（CPU 侧的浪费，值得修）
+
+**1,423,186 个小于 4 KiB 的分配**，合计 241 MB。
+这是池化失效的形态：142 万次分配/释放本身就要时间，也制造碎片。
+来源最可能是**描述符槽**与小的影子窗口，每次一个。这条要单独查。
+
+### 下一步
+
+1. 把 142 万个小分配收敛（按块池化）——CPU 侧收益，低风险；
+2. GPU 逐命令耗时：`VICTORY_TIMELINE=<文件>` 的写法已确认（`timeline/record.rs:467`，配合
+   `VICTORY_TIMELINE_AT` / `VICTORY_TIMELINE_FRAMES`），但这次跑到 120 秒没写文件（帧号未到），
+   下次用更小的 `_AT`（如 120）再试。
