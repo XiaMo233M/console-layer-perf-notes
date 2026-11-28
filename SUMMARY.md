@@ -3158,3 +3158,48 @@ preparing 46 ms 的大头是：
 1. 把 22 ms 拆成「检查（39 ns/页 × 页数）」与「拷贝（90.7 MB / 有效带宽）」两部分，给出各自地板；
 2. 测**跨 list / 跨帧的重复刷新**：同一 `(host, addr, bytes)` 在一帧内被刷新几次（现在只按 list 去重）；
 3. 若重复高，把 `refreshed` 提到「每提交」甚至「每帧」粒度，用版本号而非重扫判断。
+
+---
+
+## 84. 刷新工作：88.2% 的调用在问同一帧里已经问过的范围
+
+### 探针（`VICTORY_TABLE_MIRROR` 之外的新模块 `refresh_repeat`，diagnostics only）
+
+在 `Host::update`（**每一次刷新**的唯一入口）里记 `(copy 地址, from, len)` 到全局集；
+每 **20,000 次**刷新为一个窗口（约等于一帧的量，实测 20,383 次/帧）报告并清空。
+（第一版按 `frame::current()` 分帧清空——被多线程打断，每帧只报出 2 次，已改成窗口口径。）
+
+### 实测（150 秒，11.5 fps，preparing 51.0 ms，帧行 copies 22.5 ms）
+
+```
+每 20,000 次刷新（中位）：
+  重复次数    17,643 次   ⇒ 重复占比 88.2%
+  询问字节   144,772 MB（窗口）
+  重复字节    99,736 MB   ⇒ 68.9% 的字节是重复询问
+```
+
+### 为什么这是最大的一条线
+
+- 刷新是 preparing 46–51 ms 里的 **22.5 ms**（帧行 "copies"），其构成已在 §83 定位；
+- `copies per frame` 行（`copystat`）给出细节：
+  ```
+  refreshes 20,383 次/帧；moves 21.99 ms（memcpy 时间，正好等于 22.0 ms）
+  watches 479 次 24.34 ms；checked 7,622 MB，unchanged 7,531 MB  ← 98.8% 白查
+  ```
+- **每次刷新都会分配**：`shadow.update` 里 `pending` 过滤出一个 `Vec`，`watch::writes` 又把脏页收进一个 `Vec`；
+  88% 的调用是白分配、白扫描。
+
+### 已找到的正确性落点
+
+`crate::watch::nothing_new(start, end, base, copied, ranged)`（`watch.rs:740`）：
+给定上次决定所用的基值（`base`）与每页计数（`copied`），它能**免分配**回答「这次刷新会不会找到新东西」。
+⇒ 去重的做法是：记住每个范围的最近一次决定依据，重复调用时先用 `nothing_new` 判定，
+为真则**整次跳过**（不分配、不扫描、不查 journal）。
+
+### 下一步（设计已定，实现需按约束走）
+
+1. 实现必须**默认关闭**（`VICTORY_REFRESH_SKIP=1` 才开），关闭时逐字节等价；
+2. 记住依据的容器要低开销（按 shadow + 范围偏移的开放寻址表，不要 HashMap 分配）；
+3. 正确性要点：标题写入会推进 journal；`nothing_new` 判真才跳，判假走原路；
+4. 验证：先看 `refresh_calls_window` 的重复占比是否降到接近 0、`moves` 与帧行 copies 是否下降，
+   再过安全门的截图对比（静止帧 128/192/256）。
