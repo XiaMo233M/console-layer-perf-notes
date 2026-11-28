@@ -3203,3 +3203,51 @@ preparing 46 ms 的大头是：
 3. 正确性要点：标题写入会推进 journal；`nothing_new` 判真才跳，判假走原路；
 4. 验证：先看 `refresh_calls_window` 的重复占比是否降到接近 0、`moves` 与帧行 copies 是否下降，
    再过安全门的截图对比（静止帧 128/192/256）。
+
+---
+
+## 85. 刷新跳过（`VICTORY_REFRESH_SKIP=1`，默认关）：已实现、画质门 0 差异、性能信号不干净
+
+### 实现
+
+复用**已存在**的 `Shadow::nothing_new(address, len)`（`shadow.rs:3985`，它已处理 place、裁剪、watched 状态、pending 间隙，
+再调 `watch::nothing_new`，**不分配**）。跳过点放在 `update_free` 里、`watch::writes()` **之前**
+（否则它那笔「脏页 Vec」的分配就白省了）：
+
+```rust
+if refresh_skip() && self.nothing_new(from, to - from) { SKIPPED += 1; return 0; }
+```
+
+开关 `VICTORY_REFRESH_SKIP=1` 才开；关闭时逐字节等价。计数 `shadow::SKIPPED` 由探针行报出（`refresh_skips_window`）。
+
+### A/B（每侧 3 次，120 秒，取最后 3 条帧行的中位）
+
+```
+skip-off  帧时 69.0 ms  preparing 46.1  copies 17.9  GPU 3.0  draws 2,838  skips 0      重复率 88.7%
+skip-on   帧时 62.5 ms  preparing 40.9  copies 14.5  GPU 6.8  draws 3,580  skips 1,052  重复率 88.7%
+```
+
+- 帧时 −9.4%、preparing −11%、copies −19%；
+- **但 draws 差 +26%（>5%）⇒ SCENE MISMATCH，这个增益不能当结论**；
+- **skips 只有 1,052 / 20,000 ≈ 5%**，远低于 88.7% 的重复率 ⇒ 大多数重复询问不满足 `nothing_new`
+  （日志未覆盖该范围——需要先 "asking"——或有 shader 的 pending 写overlap）。
+
+### 画质门（静止帧，逐像素）
+
+```
+frame-128 / 192 / 256：差异像素 0.00%，最大通道差 0
+同配置两次运行的基线噪声：也是 0.00%
+```
+
+⇒ 这个改动在静止画面上**不可见**。（动态画面仍无法自动判定，见 §81。）
+
+### 两条必须记住的口径
+
+1. 探针在 `Host::update` 入口计数，**跳过的调用仍被计入** calls 与 repeats ⇒ 开关打开后重复率仍是 88.7% 是**预期的**，
+   它量的是「需求」，不是「工作」；
+2. 若要看真实收益，必须用 `copies per frame` 行里的 `moves`（memcpy 时间）与帧行 copies，且 **draws 差必须 <5%**。
+
+### 下一步
+
+用安全门脚本（等世界起点、draws 差 >5% 判 SCENE MISMATCH）重跑 A/B，拿干净信号；
+同时把 `nothing_new` 判假的原因分类（未 asking / pending 写 / 页面部分覆盖），因为那决定了剩下 83% 的重复能不能也省掉。
