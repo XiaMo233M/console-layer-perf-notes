@@ -3047,3 +3047,61 @@ mesh        8765/8765 emitted，8694 validated    （71 个超 32768 输出上�
 - copies 阶段还有 **7.55 ms** 完全未解释（已测八块合计 7.25 / 阶段 14.8）。它不碰描述符，风险低；
   但**加计时点前必须先压 host.rs 注释**（只剩 46 B，政策上限 655,360 B）；
 - 之后才是镜像缓存（需先补设备级测试）。
+
+---
+
+## 82. copies 阶段：把残差分到每提交粒度，并排除两个候选
+
+### 结构调整（符合重构目标，顺手解决空间问题）
+
+`host.rs` 只剩 46 B（政策上限 655,360 B），无法加计时点。把**自包含的诊断模块 `copies_work`**（190 行、纯静态计数）
+抽成 `crates/victory-gpu/src/host/copies_work.rs`：
+
+```
+host.rs         655,314 B → 646,870 B（余量 8,744 B）
+copies_work.rs                9,177 B
+```
+
+坑：用 PowerShell `Get-Content`/`Set-Content` 会把 **LF 改成 CRLF**（文件反而变大 5.5 KB）。
+必须用 `[IO.File]::ReadAllText` / `WriteAllText`，并先探测原换行风格。
+
+### 新增 PRE 块：排除「预构建区」
+
+`copies_work::PRE` 覆盖 `card_before` 开头到第一个块之前（declared Vec、`picked::with`、looked Vec、队列序锁）。
+
+### 实测（一份 150 秒运行的最后一个 120 提交窗口）
+
+```
+提交/帧 = 120 ÷ 3 帧 = 40
+每提交耗时（µs）：
+  taken          105.0     ← 最大
+  the_list        48.8
+  compare         34.0
+  what_changed    25.9
+  whole           19.7
+  declared         9.0
+  pre              1.4     ← 预构建区很小，排除
+  picked           0.2
+  placed           0.6
+  九块合计       244.6 µs/submission
+```
+
+对照帧行：`copies 18.0 ms/帧` ⇒ **450 µs/submission** ⇒ **残差约 205 µs/sub ≈ 8.2 ms/帧**。
+
+### 已排除的两个候选
+
+1. **预构建区（PRE）**：只有 1.4 µs；
+2. **`card_done`**：`back_work::back_done` 只有 **1.5 µs**（它已在另一个模块里被计时，且很小）。
+
+⇒ 残差在 `card_before` 里**各块之间未被任何 block 覆盖的代码**（TAKEN 与 THE_LIST 之间、THE_LIST 与 COMPARE 之间、
+以及 COMPARE 之后到 `Some(plan)` 之前）。
+
+### 工具坑（再次确认）
+
+`copies_*_ms_frame` 这组字段的分母 `copies_frames` 实测为 0（`frames.max(1)` 兜底成 1），
+所以它们实际是**窗口内总微秒**，不是 ms/帧。**要用 `copies_*_us`（每提交微秒）再乘提交/帧**。
+
+### 下一步
+
+围绕 `card_before` 加一个 TOTAL 块（入口到 `Some(plan)`），用「TOTAL − 九块之和」直接量出未覆盖量，
+再在 TAKEN→THE_LIST、THE_LIST→COMPARE 两个缝里各加一个块。
