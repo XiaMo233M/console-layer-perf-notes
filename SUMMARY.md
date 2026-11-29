@@ -3920,3 +3920,48 @@ while let Some(&&(p, _)) = writes.peek() {
 1. `VICTORY_CHUNK_WATCH=1` 默认关；
 2. `cargo test --workspace` + 真机 A/B（每侧 3 次、`µs/draw`、draws 差 <5%）；
 3. 静止帧截图门（128/192/256）——若出现贴图错乱，首疑「块内条目 drain」这一步。
+
+---
+
+## 101. 块级跳过（页循环内）第一版：**把游戏跑崩了**，按约束回退
+
+### 实现
+
+在 `copy_stale` 的页循环顶部加 `skip_until` 标记：遇到「完整落在范围内 且 chunk_last <= floor」的块时，
+关闭当前 run、把块内 journal 条目 drain 掉、`skip_until = last_page + 1`，随后的页只付一次比较。
+
+### 结果（`VICTORY_CHUNK_WATCH=1`，每侧 3 次）
+
+```
+sk-off: 整帧 26.43 µs/draw  preparing 19.39  样本 28  异常 0
+sk-on : 无 fps 行（三次全部崩溃）
+```
+
+`sk-on` 三次的 stderr 各 792 KB，末尾是**标题自己的崩溃上报器**：
+
+```
+BacktraceBreakpad: URL: https://submit.backtrace.io/...
+Payload size: 28919836
+victory_hle::modules::net: HTTP connection blocked destination=submit.backtrace.io:443
+```
+
+即标题进程崩溃（我方日志里没有 panic、没有 device removed）。
+
+### 处理
+
+按目标约束 ②（一旦发现崩溃/画面异常立刻回退）：`git checkout -- crates/victory-gpu/src/shadow.rs`，
+回到 HEAD（`2eb264c`）。`VICTORY_CHUNK_WATCH` 的页循环跳出版本**不进代码库**。
+
+### 最可能的错因（下一轮先查这三处）
+
+1. **drain 的边界**：`while let Some(&&(p, _)) = writes.peek() { if p > last_page { break } ... }` ——
+   若 `last_page` 用的是**块末页**而实际拷贝范围在块内提前结束，会丢掉仍需要的条目；
+2. **run 的收口**：跳过时用 `(first_page * PAGE).min(to)` 关闭 run，但若同一 run 起于更早的页、
+   或跳过后紧接着又开新 run，可能产出越界或重叠的 run；
+3. **floor 的语义**：地板只在「整块被完整刷新」时推进（且只在 `VICTORY_WATCH_STAMPS`/`CHUNK_WATCH` 打开时），
+   若某块曾以**部分覆盖**刷新过而地板被误推，跳过会漏更新 ⇒ 复制到旧字节。
+
+### 结论
+
+M3 的「页循环内块级跳过」**第一次实现即崩溃**，需要按上面三处逐条排查；
+不能用「加个开关就行」的方式留在库里——崩溃是标题进程级，不是我们进程内的可恢复错误。
